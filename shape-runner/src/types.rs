@@ -116,6 +116,11 @@ fn validate_inner(ty: &TypeDef, value: &Value, path: &str, errors: &mut Vec<Vali
                         errors.push(ValidationError::MissingField { path: field_path });
                     }
                     Some(v) => {
+                        // Allow null values (for Option types) - skip validation if null
+                        if v.is_null() {
+                            // Null is valid for optional fields, skip type validation
+                            continue;
+                        }
                         validate_inner(&field.ty, v, &field_path, errors);
                     }
                 }

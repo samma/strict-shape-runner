@@ -3,7 +3,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::shape::{FeatureDesignInput, FeatureDesignOutput, FormationInput, FormationOutput};
+use crate::shape::{FeatureDesignInput, FeatureDesignOutput, FormationInput, FormationOutput, TacticalCommandInput, TacticalCommandOutput};
 use crate::types::{validate, TypeDef, ValidationError};
 
 #[derive(Clone)]
@@ -211,6 +211,149 @@ impl LlmClient {
                     eprintln!("[DEMO] ✗ Validation failed with {} error(s)", errors.len());
                     last_errors = Some(errors);
                     last_json_error = None; // Clear JSON error since JSON was valid
+                    if attempt < max_retries - 1 {
+                        eprintln!("[DEMO] Retrying...\n");
+                    }
+                    continue;
+                }
+            }
+        }
+
+        Err(anyhow!(
+            "LLM failed to produce valid output after {} attempts",
+            max_retries
+        ))
+    }
+
+    pub async fn generate_tactical_command(
+        &self,
+        input: &TacticalCommandInput,
+        output_schema: &TypeDef,
+    ) -> Result<TacticalCommandOutput> {
+        let max_retries = 3;
+        let mut last_errors: Option<Vec<ValidationError>> = None;
+        let mut last_json_error: Option<String> = None;
+
+        for attempt in 0..max_retries {
+            eprintln!("[DEMO] TacticalCommand attempt {} of {}", attempt + 1, max_retries);
+            if let Some(ref errors) = last_errors {
+                eprintln!("[DEMO] Previous validation errors:");
+                for err in errors {
+                    eprintln!("[DEMO]   - {}", err);
+                }
+            }
+            if let Some(ref json_err) = last_json_error {
+                eprintln!("[DEMO] Previous JSON parse error: {}", json_err);
+            }
+            
+            let prompt = build_tactical_command_prompt(input, output_schema, last_errors.as_ref(), last_json_error.as_deref());
+
+            let llm_json_text = self.call_llm(&prompt).await?;
+            
+            // Try to parse JSON - retry if it fails
+            let value: Value = match serde_json::from_str(&llm_json_text) {
+                Ok(v) => v,
+                Err(e) => {
+                    let error_msg = format!("{}", e);
+                    eprintln!("[DEMO] JSON parse error: {}", error_msg);
+                    
+                    if attempt == max_retries - 1 {
+                        return Err(anyhow!("LLM did not return valid JSON after {} attempts. Last error: {}", max_retries, error_msg));
+                    }
+                    
+                    last_json_error = Some(error_msg);
+                    last_errors = None;
+                    if attempt < max_retries - 1 {
+                        eprintln!("[DEMO] Retrying with JSON error feedback...\n");
+                    }
+                    continue;
+                }
+            };
+
+            match validate(output_schema, &value) {
+                Ok(()) => {
+                    eprintln!("[DEMO] ✓ Schema validation passed!");
+                    let typed: TacticalCommandOutput = serde_json::from_value(value)?;
+                    
+                    // Custom validation: verify coordinate count matches unit count
+                    if typed.formation_coordinates.len() != input.selected_units.len() {
+                        eprintln!("[DEMO] ✗ Coordinate count mismatch: expected {}, got {}", 
+                            input.selected_units.len(), typed.formation_coordinates.len());
+                        let mut errors = Vec::new();
+                        errors.push(ValidationError::TypeMismatch {
+                            path: "$.formation_coordinates".to_string(),
+                            expected: format!("array with exactly {} items", input.selected_units.len()),
+                            found: format!("array with {} items", typed.formation_coordinates.len()),
+                        });
+                        last_errors = Some(errors);
+                        last_json_error = None;
+                        if attempt < max_retries - 1 {
+                            eprintln!("[DEMO] Retrying with coordinate count feedback...\n");
+                        }
+                        continue;
+                    }
+                    
+                    // Validate enum values
+                    let valid_formations = ["wedge", "circle", "line", "vanguard", "phalanx", "pincer"];
+                    if let Some(ref formation_type) = typed.formation_type {
+                        if !valid_formations.contains(&formation_type.as_str()) {
+                            eprintln!("[DEMO] ✗ Invalid formation type: {}", formation_type);
+                            let mut errors = Vec::new();
+                            errors.push(ValidationError::TypeMismatch {
+                                path: "$.formation_type".to_string(),
+                                expected: format!("one of: {:?}", valid_formations),
+                                found: formation_type.clone(),
+                            });
+                            last_errors = Some(errors);
+                            last_json_error = None;
+                            if attempt < max_retries - 1 {
+                                eprintln!("[DEMO] Retrying with formation type feedback...\n");
+                            }
+                            continue;
+                        }
+                    }
+                    
+                    let valid_actions = ["charge", "retreat", "surround", "hold", "flank"];
+                    if !valid_actions.contains(&typed.tactical_action.as_str()) {
+                        eprintln!("[DEMO] ✗ Invalid tactical action: {}", typed.tactical_action);
+                        let mut errors = Vec::new();
+                        errors.push(ValidationError::TypeMismatch {
+                            path: "$.tactical_action".to_string(),
+                            expected: format!("one of: {:?}", valid_actions),
+                            found: typed.tactical_action.clone(),
+                        });
+                        last_errors = Some(errors);
+                        last_json_error = None;
+                        if attempt < max_retries - 1 {
+                            eprintln!("[DEMO] Retrying with tactical action feedback...\n");
+                        }
+                        continue;
+                    }
+                    
+                    // Validate confidence range
+                    if typed.confidence < 0.0 || typed.confidence > 1.0 {
+                        eprintln!("[DEMO] ✗ Invalid confidence: {}", typed.confidence);
+                        let mut errors = Vec::new();
+                        errors.push(ValidationError::TypeMismatch {
+                            path: "$.confidence".to_string(),
+                            expected: "number between 0.0 and 1.0".to_string(),
+                            found: format!("{}", typed.confidence),
+                        });
+                        last_errors = Some(errors);
+                        last_json_error = None;
+                        if attempt < max_retries - 1 {
+                            eprintln!("[DEMO] Retrying with confidence range feedback...\n");
+                        }
+                        continue;
+                    }
+                    
+                    eprintln!("[DEMO] ✓ All validation passed! Returning result.");
+                    return Ok(typed);
+                }
+                Err(errors) => {
+                    eprintln!("[DEMO] ✗ Validation failed with {} error(s)", errors.len());
+                    last_errors = Some(errors);
+                    last_json_error = None;
                     if attempt < max_retries - 1 {
                         eprintln!("[DEMO] Retrying...\n");
                     }
@@ -495,6 +638,96 @@ fn build_formation_prompt(
             s.push_str("- ");
             s.push_str(&e.to_string());
             s.push('\n');
+        }
+        s.push_str("\nFix these issues and output ONLY corrected JSON.\n");
+    }
+
+    s
+}
+
+fn build_tactical_command_prompt(
+    input: &TacticalCommandInput,
+    output_schema: &TypeDef,
+    last_errors: Option<&Vec<ValidationError>>,
+    last_json_error: Option<&str>,
+) -> String {
+    let mut s = String::new();
+
+    s.push_str("You are a system that strictly outputs JSON.\n");
+    s.push_str("You must produce a JSON object that matches this schema:\n\n");
+    s.push_str(&describe_schema(output_schema, 0));
+    s.push_str("\n\nThe JSON must be parseable and not contain comments or explanations.\n");
+    s.push_str("Do not wrap it in markdown code fences.\n");
+    s.push_str("Do not include control characters (null bytes, etc.) in your output.\n");
+    s.push_str("Escape special characters properly in JSON strings (use \\n for newlines, etc.).\n\n");
+
+    s.push_str("Task: Interpret a natural language tactical command and generate formation coordinates and tactical actions.\n\n");
+    s.push_str("Command: ");
+    s.push_str(&input.command_text);
+    s.push_str("\n\n");
+    s.push_str(&format!("Selected units: {} units\n", input.selected_units.len()));
+    
+    // Include game state context
+    s.push_str("\nGame State:\n");
+    s.push_str(&format!("- Board bounds: ({}, {})\n", input.game_state.board_bounds.0, input.game_state.board_bounds.1));
+    s.push_str(&format!("- Game tick: {}\n", input.game_state.game_tick));
+    s.push_str(&format!("- Player units: {}\n", input.game_state.units.len()));
+    s.push_str(&format!("- Enemy units: {}\n", input.game_state.enemies.len()));
+    s.push_str(&format!("- Current formations: {}\n", input.game_state.current_formations.len()));
+    
+    if !input.game_state.tactical_opportunities.is_empty() {
+        s.push_str("- Tactical opportunities:\n");
+        for opp in &input.game_state.tactical_opportunities {
+            s.push_str(&format!("  - {}\n", opp));
+        }
+    }
+    
+    s.push_str("\nFormation Types (optional, can be null):\n");
+    s.push_str("- wedge: +20% attack, -10% defense\n");
+    s.push_str("- circle: +30% defense, -10% movement\n");
+    s.push_str("- line: +15% range, +10% movement\n");
+    s.push_str("- vanguard: +25% movement, +10% attack\n");
+    s.push_str("- phalanx: +40% defense, -20% movement\n");
+    s.push_str("- pincer: +15% attack, +10% movement\n");
+    
+    s.push_str("\nTactical Actions (required):\n");
+    s.push_str("- charge: Fast movement, +20% attack, -15% defense\n");
+    s.push_str("- retreat: Move away, +25% defense, -20% attack\n");
+    s.push_str("- surround: Encircle target, +10% attack on surrounded target\n");
+    s.push_str("- hold: Maintain position, +30% defense\n");
+    s.push_str("- flank: Move to side, +25% attack on first strike\n");
+    
+    s.push_str("\nCRITICAL: You MUST generate EXACTLY ");
+    s.push_str(&input.selected_units.len().to_string());
+    s.push_str(" coordinates in formation_coordinates array, no more, no less.\n");
+    s.push_str("The coordinates should form the requested formation pattern.\n");
+    s.push_str("Coordinates should be relative to the target location (or current position if no target).\n");
+    s.push_str("Confidence should be between 0.0 and 1.0 indicating your confidence in the interpretation.\n");
+    
+    s.push_str("\nExample output format:\n");
+    s.push_str("{\n");
+    s.push_str("  \"formation_type\": \"wedge\",\n");
+    s.push_str("  \"target_location\": {\"x\": 100.0, \"y\": 50.0},\n");
+    s.push_str("  \"target_entity\": null,\n");
+    s.push_str("  \"tactical_action\": \"charge\",\n");
+    s.push_str("  \"formation_coordinates\": [{\"x\": 0.0, \"y\": 0.0}, {\"x\": 10.0, \"y\": 0.0}, {\"x\": 5.0, \"y\": 10.0}],\n");
+    s.push_str("  \"confidence\": 0.9\n");
+    s.push_str("}\n");
+    
+    s.push_str("\nCRITICAL: Output ONLY the JSON object, nothing else. No text before or after. No markdown. No explanations.\n");
+
+    if let Some(json_err) = last_json_error {
+        s.push_str("\nYour previous response was not valid JSON. The error was:\n");
+        s.push_str(json_err);
+        s.push_str("\n\nPlease output ONLY valid, parseable JSON without any control characters or formatting issues.\n");
+    }
+
+    if let Some(errors) = last_errors {
+        s.push_str("\nYour previous JSON had these validation problems:\n");
+        for e in errors {
+            s.push_str("- ");
+            s.push_str(&e.to_string());
+            s.push_str("\n");
         }
         s.push_str("\nFix these issues and output ONLY corrected JSON.\n");
     }

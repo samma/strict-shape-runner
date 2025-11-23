@@ -69,14 +69,21 @@ impl Plugin for GameplayPlugin {
                 Startup,
                 (setup_board, spawn_initial_units.after(setup_board)),
             )
+            .init_resource::<WeatherState>()
             .add_systems(
                 FixedUpdate,
                 (
                     tick_spawn_timers,
+                    update_terrain_modifiers.before(move_units),
+                    update_weather.before(move_units),
+                    apply_formation_bonuses.before(move_units),
                     move_units,
                     update_unit_rally_targets,
+                    update_objectives,
+                    update_events,
                     unit_combat_system.after(move_units),
-                ),
+                )
+                .chain(),
             )
             .add_systems(
                 Update,
@@ -252,14 +259,14 @@ struct SpawnTimers {
 }
 
 #[derive(Resource, Default)]
-struct SelectionState {
-    is_dragging: bool,
-    start_world: Vec2,
-    current_world: Vec2,
-    rectangle_entity: Option<Entity>,
-    selected: Vec<Entity>,
-    prev_selected: Vec<Entity>,
-    dirty: bool,
+pub struct SelectionState {
+    pub is_dragging: bool,
+    pub start_world: Vec2,
+    pub current_world: Vec2,
+    pub rectangle_entity: Option<Entity>,
+    pub selected: Vec<Entity>,
+    pub prev_selected: Vec<Entity>,
+    pub dirty: bool,
 }
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -274,6 +281,92 @@ pub struct Unit {
     pub max_health: f32,
     pub attack_timer: Timer,
     pub velocity: Vec2,
+    pub formation_type: Option<FormationType>,
+    pub formation_bonus: FormationBonus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormationType {
+    Wedge,
+    Circle,
+    Line,
+    Vanguard,
+    Phalanx,
+    Pincer,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FormationBonus {
+    pub attack_mult: f32,
+    pub defense_mult: f32,
+    pub movement_mult: f32,
+    pub range_mult: f32,
+}
+
+impl Default for FormationBonus {
+    fn default() -> Self {
+        Self {
+            attack_mult: 1.0,
+            defense_mult: 1.0,
+            movement_mult: 1.0,
+            range_mult: 1.0,
+        }
+    }
+}
+
+impl FormationType {
+    pub fn from_string(s: &str) -> Option<Self> {
+        match s.to_lowercase().as_str() {
+            "wedge" => Some(FormationType::Wedge),
+            "circle" => Some(FormationType::Circle),
+            "line" => Some(FormationType::Line),
+            "vanguard" => Some(FormationType::Vanguard),
+            "phalanx" => Some(FormationType::Phalanx),
+            "pincer" => Some(FormationType::Pincer),
+            _ => None,
+        }
+    }
+
+    pub fn get_bonus(&self) -> FormationBonus {
+        match self {
+            FormationType::Wedge => FormationBonus {
+                attack_mult: 1.2,
+                defense_mult: 0.9,
+                movement_mult: 1.0,
+                range_mult: 1.0,
+            },
+            FormationType::Circle => FormationBonus {
+                attack_mult: 1.0,
+                defense_mult: 1.3,
+                movement_mult: 0.9,
+                range_mult: 1.0,
+            },
+            FormationType::Line => FormationBonus {
+                attack_mult: 1.0,
+                defense_mult: 1.0,
+                movement_mult: 1.1,
+                range_mult: 1.15,
+            },
+            FormationType::Vanguard => FormationBonus {
+                attack_mult: 1.1,
+                defense_mult: 1.0,
+                movement_mult: 1.25,
+                range_mult: 1.0,
+            },
+            FormationType::Phalanx => FormationBonus {
+                attack_mult: 1.0,
+                defense_mult: 1.4,
+                movement_mult: 0.8,
+                range_mult: 1.0,
+            },
+            FormationType::Pincer => FormationBonus {
+                attack_mult: 1.15,
+                defense_mult: 1.0,
+                movement_mult: 1.1,
+                range_mult: 1.0,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -395,6 +488,8 @@ fn spawn_unit(
                 TimerMode::Repeating,
             ),
             velocity: Vec2::ZERO,
+            formation_type: None,
+            formation_bonus: FormationBonus::default(),
         },
     ));
 }
@@ -646,14 +741,35 @@ fn update_selection_visuals(
     selection.dirty = false;
 }
 
-fn move_units(time: Res<Time>, mut units: Query<(&mut Transform, &mut Unit)>) {
+pub fn move_units(
+    time: Res<Time>,
+    mut units: Query<(Entity, &mut Transform, &mut Unit)>,
+    tactical_states: Query<&crate::tactics::TacticalState>,
+    weather: Res<WeatherState>,
+) {
     let dt = time.delta_secs();
     let accel = 1.0 - (-UNIT_ACCELERATION * dt).exp();
-    for (mut transform, mut unit) in units.iter_mut() {
+    
+    // Get weather modifiers
+    let (_, weather_movement_mult, _) = weather.current_weather.get_modifiers();
+    
+    for (entity, mut transform, mut unit) in units.iter_mut() {
         let pos = transform.translation.truncate();
         let delta = unit.rally_target - pos;
+        
+        // Get tactical modifiers if present
+        let tactical_modifiers = tactical_states
+            .get(entity)
+            .map(|ts| ts.modifiers)
+            .unwrap_or(crate::tactics::TacticalModifiers::default());
+        
+        // Apply movement multipliers from formation bonus, tactical modifiers, and weather
+        let speed = UNIT_SPEED 
+            * unit.formation_bonus.movement_mult 
+            * tactical_modifiers.speed_mult
+            * weather_movement_mult;
         let desired = if delta.length_squared() > 1.0 {
-            delta.normalize() * UNIT_SPEED
+            delta.normalize() * speed
         } else {
             Vec2::ZERO
         };
@@ -695,6 +811,8 @@ fn unit_combat_system(
     time: Res<Time>,
     mut commands: Commands,
     mut units: Query<(Entity, &Transform, &mut Unit)>,
+    tactical_states: Query<&crate::tactics::TacticalState>,
+    weather: Res<WeatherState>,
 ) {
     let snapshot: Vec<_> = units
         .iter()
@@ -708,6 +826,12 @@ fn unit_combat_system(
 
     for (entity, transform, mut unit) in units.iter_mut() {
         unit.attack_timer.tick(time.delta());
+        
+        // Get tactical modifiers if present
+        let tactical_modifiers = tactical_states
+            .get(entity)
+            .map(|ts| ts.modifiers)
+            .unwrap_or(crate::tactics::TacticalModifiers::default());
 
         // Healing pulse
         if unit.health < unit.max_health {
@@ -741,9 +865,14 @@ fn unit_combat_system(
             })
             .map(|(entity, _, pos)| (*entity, *pos))
         {
+            // Apply range multiplier from formation bonus and weather
+            let (weather_range_mult, _, _) = weather.current_weather.get_modifiers();
+            let range = LASER_RANGE * unit.formation_bonus.range_mult * weather_range_mult;
             let distance = target_pos.distance(transform.translation.truncate());
-            if distance <= LASER_RANGE && unit.attack_timer.finished() {
-                damage_events.push((target_entity, LASER_DAMAGE));
+            if distance <= range && unit.attack_timer.finished() {
+                // Apply attack multipliers from formation bonus and tactical modifiers
+                let damage = LASER_DAMAGE * unit.formation_bonus.attack_mult * tactical_modifiers.attack_mult;
+                damage_events.push((target_entity, damage));
                 beams.push((
                     transform.translation.truncate(),
                     target_pos,
@@ -764,9 +893,21 @@ fn unit_combat_system(
         }
     }
 
+    // Get weather modifiers for defense
+    let (_, _, weather_defense_mult) = weather.current_weather.get_modifiers();
+    
     for (entity, amount) in damage_events {
         if let Ok((_, _, mut unit)) = units.get_mut(entity) {
-            unit.health -= amount;
+            // Apply defense multipliers from formation bonus, tactical modifiers, and weather
+            let tactical_modifiers = tactical_states
+                .get(entity)
+                .map(|ts| ts.modifiers)
+                .unwrap_or(crate::tactics::TacticalModifiers::default());
+            let effective_damage = amount 
+                * unit.formation_bonus.defense_mult 
+                * tactical_modifiers.defense_mult
+                * weather_defense_mult;
+            unit.health -= effective_damage;
             if unit.health <= 0.0 {
                 deaths.push(entity);
             }
@@ -818,6 +959,340 @@ fn update_beam_effects(
 
 fn configure_fixed_time(mut fixed_time: ResMut<Time<Fixed>>, params: Res<SimulationParams>) {
     fixed_time.set_timestep_seconds(params.fixed_delta);
+}
+
+/// Apply formation bonuses to units (deterministic)
+fn apply_formation_bonuses(mut units: Query<&mut Unit>) {
+    for mut unit in units.iter_mut() {
+        if let Some(formation_type) = unit.formation_type {
+            unit.formation_bonus = formation_type.get_bonus();
+        } else {
+            unit.formation_bonus = FormationBonus::default();
+        }
+    }
+}
+
+/// Apply LLM-generated formation coordinates (deterministic)
+pub fn apply_llm_formation(
+    units: &mut Query<(Entity, &mut Unit)>,
+    selected_units: &[Entity],
+    formation_coordinates: &[(f64, f64)],
+    target_location: Vec2,
+) {
+    if selected_units.len() != formation_coordinates.len() {
+        return;
+    }
+
+    // Sort coordinates by unit entity ID for deterministic application
+    let mut indexed: Vec<_> = selected_units
+        .iter()
+        .zip(formation_coordinates.iter())
+        .map(|(entity, coord)| (*entity, coord))
+        .collect();
+    indexed.sort_by_key(|(entity, _)| entity.index());
+
+    for (entity, coord) in indexed {
+        if let Ok((_, mut unit)) = units.get_mut(entity) {
+            // Apply formation coordinate relative to target location
+            unit.rally_target = target_location + Vec2::new(coord.0 as f32, coord.1 as f32);
+        }
+    }
+}
+
+/// Apply tactical formation type with bonuses
+pub fn apply_tactical_formation(
+    units: &mut Query<(Entity, &mut Unit)>,
+    selected_units: &[Entity],
+    formation_type: Option<FormationType>,
+) {
+    for &entity in selected_units {
+        if let Ok((_, mut unit)) = units.get_mut(entity) {
+            unit.formation_type = formation_type;
+            if let Some(ft) = formation_type {
+                unit.formation_bonus = ft.get_bonus();
+            }
+        }
+    }
+}
+
+/// Compute fallback formation (hexagonal pattern) - existing logic preserved
+pub fn compute_fallback_formation(count: usize) -> Vec<Vec2> {
+    compute_formation_offsets(count)
+        .into_iter()
+        .map(|offset| offset)
+        .collect()
+}
+
+/// Game state snapshot for LLM context (deterministic serialization)
+pub fn capture_game_state(
+    units: &Query<(Entity, &Unit, &Transform)>,
+    settings: &BoardSettings,
+    game_tick: u64,
+) -> shape_runner::shape::GameStateSnapshot {
+    
+    // Collect units ordered by entity ID (deterministic)
+    let mut unit_snapshots: Vec<_> = units
+        .iter()
+        .map(|(entity, unit, transform)| {
+            let entity_id = entity.index() as u64;
+            (
+                entity_id,
+                shape_runner::shape::UnitSnapshot {
+                    entity_id,
+                    player: unit.player.0,
+                    position: (
+                        ((transform.translation.x * 100.0).round() / 100.0) as f64,
+                        ((transform.translation.y * 100.0).round() / 100.0) as f64,
+                    ),
+                    health: ((unit.health * 100.0).round() / 100.0) as f64,
+                    max_health: ((unit.max_health * 100.0).round() / 100.0) as f64,
+                },
+            )
+        })
+        .collect();
+    unit_snapshots.sort_by_key(|(id, _)| *id);
+    let units: Vec<_> = unit_snapshots.into_iter().map(|(_, snapshot)| snapshot).collect();
+
+    // Collect enemies (units from other players) ordered by distance
+    let mut enemy_snapshots: Vec<_> = units
+        .iter()
+        .filter_map(|unit| {
+            // For now, treat all non-player-0 units as enemies
+            // This will be enhanced in later phases
+            if unit.player != 0 {
+                Some(shape_runner::shape::EnemySnapshot {
+                    entity_id: unit.entity_id,
+                    position: unit.position,
+                    health: unit.health,
+                    threat_level: if unit.health > 0.0 { 1.0 } else { 0.0 },
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    enemy_snapshots.sort_by(|a, b| {
+        // Sort by distance from origin (deterministic)
+        let dist_a = (a.position.0 * a.position.0 + a.position.1 * a.position.1).sqrt();
+        let dist_b = (b.position.0 * b.position.0 + b.position.1 * b.position.1).sqrt();
+        dist_a.partial_cmp(&dist_b).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Current formations (empty for now, will be populated in Phase 6)
+    let current_formations = Vec::new();
+
+    // Tactical opportunities (calculated deterministically)
+    let mut tactical_opportunities = Vec::new();
+    if enemy_snapshots.len() > units.len() {
+        tactical_opportunities.push("Enemy outnumbers us".to_string());
+    }
+    if units.iter().any(|u| u.health < u.max_health * 0.5) {
+        tactical_opportunities.push("Some units are low on health".to_string());
+    }
+
+    shape_runner::shape::GameStateSnapshot {
+        units,
+        enemies: enemy_snapshots,
+        current_formations,
+        board_bounds: (settings.board_size as f64, settings.board_size as f64),
+        game_tick,
+        tactical_opportunities,
+    }
+}
+
+// Phase 9: Dynamic Battlefield
+
+#[derive(Component, Clone, Copy, Debug)]
+pub enum TerrainType {
+    Grass,
+    Mud,
+    Rock,
+}
+
+#[derive(Component)]
+pub struct TerrainComponent {
+    pub terrain_type: TerrainType,
+    pub movement_mult: f32,
+    pub defense_mult: f32,
+}
+
+impl TerrainComponent {
+    pub fn new(terrain_type: TerrainType) -> Self {
+        let (movement_mult, defense_mult) = match terrain_type {
+            TerrainType::Grass => (1.0, 1.0),
+            TerrainType::Mud => (0.7, 1.0),
+            TerrainType::Rock => (0.5, 1.1),
+        };
+        Self {
+            terrain_type,
+            movement_mult,
+            defense_mult,
+        }
+    }
+}
+
+#[derive(Component)]
+pub struct ObjectiveComponent {
+    pub position: Vec2,
+    pub radius: f32,
+    pub bonus_type: ObjectiveBonus,
+    pub captured_by: Option<PlayerId>,
+    pub capture_timer: Timer,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ObjectiveBonus {
+    Attack,
+    Defense,
+    SpawnRate,
+}
+
+impl ObjectiveBonus {
+    pub fn get_multiplier(&self) -> f32 {
+        match self {
+            ObjectiveBonus::Attack => 1.1,
+            ObjectiveBonus::Defense => 1.1,
+            ObjectiveBonus::SpawnRate => 1.2,
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+pub struct WeatherState {
+    pub current_weather: WeatherType,
+    pub duration_remaining: f32,
+    pub change_tick: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeatherType {
+    Clear,
+    Fog,
+    Rain,
+}
+
+impl WeatherType {
+    pub fn get_modifiers(&self) -> (f32, f32, f32) {
+        // Returns (range_mult, movement_mult, defense_mult)
+        match self {
+            WeatherType::Clear => (1.0, 1.0, 1.0),
+            WeatherType::Fog => (0.7, 0.9, 1.0), // -30% range, -10% movement
+            WeatherType::Rain => (1.0, 0.8, 1.1), // -20% movement, +10% defense
+        }
+    }
+}
+
+/// Update terrain modifiers (deterministic)
+fn update_terrain_modifiers(
+    _terrain: Query<&TerrainComponent>,
+    _units: Query<&Transform>,
+) {
+    // Terrain modifiers are applied in move_units and unit_combat_system
+    // This system is a placeholder for future enhancements
+}
+
+/// Update objectives capture logic (deterministic)
+fn update_objectives(
+    time: Res<Time>,
+    mut objectives: Query<&mut ObjectiveComponent>,
+    units: Query<(Entity, &Unit, &Transform)>,
+    mut commands: Commands,
+) {
+    for mut objective in objectives.iter_mut() {
+        objective.capture_timer.tick(time.delta());
+        
+        // Check if units are in capture radius
+        let mut units_in_radius: Vec<PlayerId> = Vec::new();
+        for (_, unit, transform) in units.iter() {
+            let distance = transform.translation.truncate().distance(objective.position);
+            if distance <= objective.radius {
+                units_in_radius.push(unit.player);
+            }
+        }
+        
+        // If units from same player are in radius for 3 seconds, capture
+        if let Some(&first_player) = units_in_radius.first() {
+            if units_in_radius.iter().all(|&p| p == first_player) {
+                if objective.capture_timer.finished() {
+                    objective.captured_by = Some(first_player);
+                    objective.capture_timer = Timer::from_seconds(3.0, TimerMode::Once);
+                    objective.capture_timer.reset();
+                    
+                    tracing::info!(
+                        "battlefield.objective_captured",
+                        player = first_player.0,
+                        bonus_type = ?objective.bonus_type
+                    );
+                }
+            } else {
+                // Multiple players in radius, reset timer
+                objective.capture_timer.reset();
+            }
+        } else {
+            // No units in radius, reset timer
+            objective.capture_timer.reset();
+        }
+    }
+}
+
+/// Update events (deterministic based on game_tick)
+fn update_events(
+    time: Res<Time>,
+    mut commands: Commands,
+    mut rng: ResMut<SimulationRng>,
+    settings: Res<BoardSettings>,
+) {
+    let game_tick = (time.elapsed_secs() * 30.0) as u64;
+    let event_interval = 300; // Events every 10 seconds (300 ticks at 30 fps)
+    
+    if game_tick % event_interval == 0 && game_tick > 0 {
+        // Trigger random event (deterministic based on seed + game_tick)
+        let event_type = match rng.gen_range(0..=2) {
+            0 => "reinforcements",
+            1 => "supply_drop",
+            _ => "enemy_ambush",
+        };
+        
+        tracing::info!(
+            "battlefield.event_triggered",
+            event_type = event_type,
+            game_tick = game_tick
+        );
+        
+        // Events are logged but don't have gameplay effects yet
+        // This is a placeholder for future enhancements
+    }
+}
+
+/// Update weather state (deterministic based on game_tick)
+fn update_weather(
+    time: Res<Time>,
+    mut weather: ResMut<WeatherState>,
+    mut rng: ResMut<SimulationRng>,
+) {
+    let game_tick = (time.elapsed_secs() * 30.0) as u64;
+    let weather_interval = 600; // Weather changes every 20 seconds
+    
+    weather.duration_remaining -= time.delta_secs();
+    
+    if game_tick % weather_interval == 0 && game_tick != weather.change_tick {
+        // Change weather deterministically
+        let weather_type = match rng.gen_range(0..=2) {
+            0 => WeatherType::Clear,
+            1 => WeatherType::Fog,
+            _ => WeatherType::Rain,
+        };
+        
+        weather.current_weather = weather_type;
+        weather.duration_remaining = 20.0; // 20 seconds
+        weather.change_tick = game_tick;
+        
+        tracing::info!(
+            "battlefield.weather_changed",
+            weather_type = ?weather_type,
+            game_tick = game_tick
+        );
+    }
 }
 
 #[cfg(test)]

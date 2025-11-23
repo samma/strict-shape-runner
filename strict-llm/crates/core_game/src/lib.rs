@@ -1,7 +1,10 @@
 //! Core Bevy game plugin composed of gameplay, UI, and diagnostics modules.
 
+pub mod command;
 pub mod diagnostics;
 pub mod gameplay;
+pub mod llm_client;
+pub mod tactics;
 pub mod ui;
 
 use bevy::ecs::schedule::ScheduleLabel;
@@ -20,6 +23,8 @@ impl Plugin for CoreGamePlugin {
             gameplay::GameplayPlugin,
             ui::UiPlugin,
             diagnostics::DiagnosticsPlugin,
+            command::CommandPlugin,
+            tactics::TacticsPlugin,
         ));
     }
 }

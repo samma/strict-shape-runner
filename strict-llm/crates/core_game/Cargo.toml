@@ -8,6 +8,13 @@ rust-version.workspace = true
 bevy.workspace = true
 tracing.workspace = true
 rand.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+tonic = "0.12"
+prost = "0.13"
+shape-runner = { path = "../../../../shape-runner" }
+tokio = { version = "1", features = ["rt", "time"] }
 
 [features]
 default = ["native"]
