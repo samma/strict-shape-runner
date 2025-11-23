@@ -1,0 +1,59 @@
+# Rust
+target/
+Cargo.lock
+**/*.rs.bk
+*.pdb
+
+# Build artifacts
+*.exe
+*.dll
+*.so
+*.dylib
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Debug
+debug/
+*.dmp
+
+# Environment
+.env
+.env.local
+
+# Test results
+test-results.json
+test-analysis.md
+TEST_REPORT.md
+
+# Protobuf binaries
+protoc/bin/
+protoc/*.zip
+
+# Node modules (if any web components added)
+node_modules/
+
+# Python (if any Python tooling added)
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+venv/
+env/
+
+# Temporary files
+*.tmp
+*.temp
+
